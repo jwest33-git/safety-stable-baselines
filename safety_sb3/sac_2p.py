@@ -109,8 +109,28 @@ class AbstractSAC2P(AbstractSAC):
     ctrl_min_alpha: float | None = None,
     ctrl_alpha_reset: bool = True,
     ctrl_target_entropy: float | None = None,
+    # --- the ctrl's next action in the critic backup (TD3-style) ---
+    # ctrl_target_tau: > 0 takes the backup's next ctrl action from a
+    # Polyak-averaged copy of the ctrl actor, updated with this tau whenever the
+    # critic target is (0: the current actor, as before). The copy only feeds
+    # the backup; rollouts, the actors' losses and saved policies use the
+    # online actor.
+    # ctrl_target_noise: > 0 adds Gaussian noise of this std (action units,
+    # actions in [-1, 1]) to the backup's next ctrl action, clipped to
+    # +-ctrl_target_noise_clip, then the action clipped to [-1, 1] (target
+    # policy smoothing): the target averages Q over nearby ctrl actions, so a
+    # narrow, mistaken peak of Q in the ctrl's action can't sustain itself.
+    ctrl_target_tau: float = 0.0,
+    ctrl_target_noise: float = 0.0,
+    ctrl_target_noise_clip: float = 0.5,
     **kwargs,
   ) -> None:
+    self.ctrl_target_tau = float(ctrl_target_tau)
+    self.ctrl_target_noise = float(ctrl_target_noise)
+    self.ctrl_target_noise_clip = float(ctrl_target_noise_clip)
+    # the averaged ctrl copy, made at the first train() from the actor then in
+    # place (so a loaded model's copy starts from its loaded actor)
+    self._ctrl_actor_target = None
     self._dstb_min_alpha_arg = None if dstb_min_alpha is None else float(dstb_min_alpha)
     self._dstb_target_entropy_arg = (
       None if dstb_target_entropy is None else float(dstb_target_entropy))
@@ -459,6 +479,17 @@ class AbstractSAC2P(AbstractSAC):
     n_critic = n_ctrl = n_dstb = 0
     dstb_cos = None
     ctrl_cos = None
+    ctrl_target_gap = None
+    # getattr: models saved before these options load without them
+    target_tau = getattr(self, "ctrl_target_tau", 0.0)
+    target_noise = getattr(self, "ctrl_target_noise", 0.0)
+    noise_clip = getattr(self, "ctrl_target_noise_clip", 0.5)
+    if target_tau > 0 and getattr(self, "_ctrl_actor_target", None) is None:
+      # the averaged copy starts as the current actor; no gradients, no optimizer
+      self._ctrl_actor_target = copy.deepcopy(self.actor)
+      self._ctrl_actor_target.optimizer = None
+      self._ctrl_actor_target.requires_grad_(False)
+      self._ctrl_actor_target.set_training_mode(False)
     for step in range(gradient_steps):
       rd = self.replay_buffer.sample(batch_size, env=self._vec_normalize_env)
 
@@ -479,7 +510,20 @@ class AbstractSAC2P(AbstractSAC):
 
       # --- critic update (soft max-min next value) ---
       with th.no_grad():
-        next_ctrl, next_ctrl_logp = self.actor.action_log_prob(rd.next_observations)
+        if target_tau > 0:
+          # the averaged ctrl picks the next action (its log-prob feeds the
+          # ctrl entropy term)
+          next_ctrl, next_ctrl_logp = self._ctrl_actor_target.action_log_prob(
+            rd.next_observations)
+        else:
+          next_ctrl, next_ctrl_logp = self.actor.action_log_prob(rd.next_observations)
+        if target_noise > 0:
+          # target policy smoothing: clipped noise on the next ctrl action. The
+          # entropy term keeps the noiseless action's log-prob (alpha_c is
+          # ~1e-6 in the go2 recipe runs, so it hardly matters).
+          noise = th.randn_like(next_ctrl) * target_noise
+          noise = noise.clamp(-noise_clip, noise_clip)
+          next_ctrl = (next_ctrl + noise).clamp(-1.0, 1.0)
         next_dstb, next_dstb_logp = self.dstb_actor.action_log_prob(
           rd.next_observations
         )
@@ -547,12 +591,21 @@ class AbstractSAC2P(AbstractSAC):
           ctrl_sample = ctrl_pi.detach()
           norms = (ctrl_sample.norm(dim=1) * ctrl_mean.norm(dim=1)).clamp_min(1e-8)
           ctrl_cos = ((ctrl_sample * ctrl_mean).sum(dim=1) / norms).mean()
+          if target_tau > 0:
+            # RMS gap between the averaged ctrl's and the online ctrl's
+            # deterministic actions: how far the backup's policy lags
+            target_mean = self._ctrl_actor_target(rd.observations, deterministic=True)
+            ctrl_target_gap = (target_mean - ctrl_mean).pow(2).mean().sqrt()
 
       if step % self.target_update_interval == 0:
         self._polyak(
           self.critic.parameters(), self.critic_target.parameters(), self.tau
         )
         self._polyak(self.batch_norm_stats, self.batch_norm_stats_target, 1.0)
+        if target_tau > 0:
+          # the averaged ctrl follows the actor at its own rate
+          self._polyak(self.actor.parameters(),
+                       self._ctrl_actor_target.parameters(), target_tau)
 
     self._n_updates += gradient_steps
     self.logger.record("train/n_updates", self._n_updates, exclude="tensorboard")
@@ -571,6 +624,8 @@ class AbstractSAC2P(AbstractSAC):
     if dstb_cos is not None:
       self.logger.record("train/dstb_sample_cos", float(dstb_cos))
       self.logger.record("train/ctrl_sample_cos", float(ctrl_cos))
+    if ctrl_target_gap is not None:
+      self.logger.record("train/ctrl_target_gap", float(ctrl_target_gap))
     self.logger.record("train/gamma", float(self.gamma))
 
   def _excluded_save_params(self):
@@ -584,6 +639,9 @@ class AbstractSAC2P(AbstractSAC):
       "_scratch_ctrl",
       "_scratch_dstb",
       "_rollout_dstb",
+      # rebuilt from the loaded actor at the first train(), so checkpoints
+      # stay loadable by safety_sb3 versions without the option
+      "_ctrl_actor_target",
     ]
 
   def _get_torch_save_params(self):
