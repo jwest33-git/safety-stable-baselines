@@ -109,8 +109,27 @@ class AbstractSAC2P(AbstractSAC):
     ctrl_min_alpha: float | None = None,
     ctrl_alpha_reset: bool = True,
     ctrl_target_entropy: float | None = None,
+    # --- ctrl action anchor ---
+    # ctrl_anchor_coef (lambda): > 0 adds
+    #   lambda * E_s ||a_det(s) - a_ref(s)||^2
+    # to the ctrl actor loss, with a_det the ctrl's deterministic (squashed
+    # mean) action and a_ref that of a frozen copy of the ctrl. Where the
+    # critic's slope in the ctrl action is under about 2 * lambda * |a - a_ref|,
+    # the anchor wins and the ctrl stays put; a steeper slope still moves it.
+    # 0: off. It may be changed between train() calls (e.g. by a callback).
+    # ctrl_anchor_every: env steps between anchor refreshes (the copy is
+    # replaced by the current ctrl). The first copy is made at the first
+    # train() with lambda > 0.
+    ctrl_anchor_coef: float = 0.0,
+    ctrl_anchor_every: int = 2_000_000,
     **kwargs,
   ) -> None:
+    self.ctrl_anchor_coef = float(ctrl_anchor_coef)
+    self.ctrl_anchor_every = int(ctrl_anchor_every)
+    # the frozen ctrl copy and the env step it was taken at (not saved: a
+    # loaded model takes a fresh copy of its loaded ctrl)
+    self._ctrl_anchor = None
+    self._ctrl_anchor_step = 0
     self._dstb_min_alpha_arg = None if dstb_min_alpha is None else float(dstb_min_alpha)
     self._dstb_target_entropy_arg = (
       None if dstb_target_entropy is None else float(dstb_target_entropy))
@@ -459,6 +478,19 @@ class AbstractSAC2P(AbstractSAC):
     n_critic = n_ctrl = n_dstb = 0
     dstb_cos = None
     ctrl_cos = None
+    # getattr: models saved before the anchor option load without it
+    anchor_coef = getattr(self, "ctrl_anchor_coef", 0.0)
+    anchor_gap_sum = _z.clone()
+    if anchor_coef > 0:
+      anchor_every = getattr(self, "ctrl_anchor_every", 2_000_000)
+      anchor_age = self.num_timesteps - getattr(self, "_ctrl_anchor_step", 0)
+      if getattr(self, "_ctrl_anchor", None) is None or anchor_age >= anchor_every:
+        # (re)take the frozen copy from the current ctrl; no gradients, no optimizer
+        self._ctrl_anchor = copy.deepcopy(self.actor)
+        self._ctrl_anchor.optimizer = None
+        self._ctrl_anchor.requires_grad_(False)
+        self._ctrl_anchor.set_training_mode(False)
+        self._ctrl_anchor_step = self.num_timesteps
     for step in range(gradient_steps):
       rd = self.replay_buffer.sample(batch_size, env=self._vec_normalize_env)
 
@@ -514,7 +546,17 @@ class AbstractSAC2P(AbstractSAC):
         )
         min_q, _ = th.min(q_pi, dim=1, keepdim=True)
         ctrl_loss = (ctrl_ent * ctrl_logp - min_q).mean()
+        # the logged loss stays the SAC part, comparable to runs without the anchor
         ctrl_loss_sum += ctrl_loss.detach(); n_ctrl += 1
+        if anchor_coef > 0:
+          # squared distance of the deterministic action from the anchor's,
+          # summed over action dims, mean over states
+          ctrl_det = self.actor(rd.observations, deterministic=True)
+          with th.no_grad():
+            ctrl_ref = self._ctrl_anchor(rd.observations, deterministic=True)
+          anchor_sq = (ctrl_det - ctrl_ref).pow(2).sum(dim=1).mean()
+          ctrl_loss = ctrl_loss + anchor_coef * anchor_sq
+          anchor_gap_sum += anchor_sq.detach()
         self.actor.optimizer.zero_grad()
         ctrl_loss.backward()
         self.actor.optimizer.step()
@@ -562,6 +604,12 @@ class AbstractSAC2P(AbstractSAC):
       self._record_window_max("train/critic_loss_max", critic_loss_max.item())
     if n_ctrl:
       self.logger.record_mean("train/ctrl_actor_loss", (ctrl_loss_sum / n_ctrl).item())
+      if anchor_coef > 0:
+        # RMS per action dim of the ctrl's distance from its anchor, the same
+        # unit as the drift metric's action change
+        anchor_rms = (anchor_gap_sum / n_ctrl / self.ctrl_action_dim).sqrt()
+        self.logger.record_mean("train/ctrl_anchor_gap", anchor_rms.item())
+        self.logger.record("train/ctrl_anchor_coef", float(anchor_coef))
     if n_dstb:
       self.logger.record_mean("train/dstb_actor_loss", (dstb_loss_sum / n_dstb).item())
     # Per-actor entropy temperature (alpha) + gamma; ctrl_ent/dstb_ent hold the
@@ -584,6 +632,9 @@ class AbstractSAC2P(AbstractSAC):
       "_scratch_ctrl",
       "_scratch_dstb",
       "_rollout_dstb",
+      # retaken from the loaded ctrl at the first train(), so checkpoints stay
+      # loadable by safety_sb3 versions without the option
+      "_ctrl_anchor",
     ]
 
   def _get_torch_save_params(self):
