@@ -128,8 +128,28 @@ class AbstractSAC2P(AbstractSAC):
     # dstb_anchor_every env steps. A soft alternative to freezing the dstb.
     dstb_anchor_coef: float = 0.0,
     dstb_anchor_every: int = 2_000_000,
+    # --- what the anchors hold (both actors, active while that coef > 0) ---
+    # <actor>_anchor_kind "mean": coef * ||a_det - a_ref||^2 on the squashed
+    #   mean action (above), plus <actor>_anchor_logstd_coef *
+    #   ||log_std - log_std_ref||^2 (summed over action dims, mean over states)
+    #   so the std can't wander while the mean is held.
+    # "kl": coef * KL(pi || pi_ref) of the pre-squash Gaussians (the tanh is
+    #   the same bijection for both, so this is also the squashed KL); with the
+    #   reference in the denominator, a mean move costs (d mu)^2 / (2 sigma_ref^2)
+    #   whatever the current std. The logstd coef is then unused.
+    ctrl_anchor_kind: str = "mean",
+    ctrl_anchor_logstd_coef: float = 0.0,
+    dstb_anchor_kind: str = "mean",
+    dstb_anchor_logstd_coef: float = 0.0,
     **kwargs,
   ) -> None:
+    for kind in (ctrl_anchor_kind, dstb_anchor_kind):
+      if kind not in ("mean", "kl"):
+        raise ValueError(f"anchor kind {kind!r} is not 'mean' or 'kl'")
+    self.ctrl_anchor_kind = ctrl_anchor_kind
+    self.ctrl_anchor_logstd_coef = float(ctrl_anchor_logstd_coef)
+    self.dstb_anchor_kind = dstb_anchor_kind
+    self.dstb_anchor_logstd_coef = float(dstb_anchor_logstd_coef)
     self.ctrl_anchor_coef = float(ctrl_anchor_coef)
     self.ctrl_anchor_every = int(ctrl_anchor_every)
     # the frozen ctrl copy and the env step it was taken at (not saved: a
@@ -491,7 +511,12 @@ class AbstractSAC2P(AbstractSAC):
     ctrl_cos = None
     # getattr: models saved before the anchor option load without it
     anchor_coef = getattr(self, "ctrl_anchor_coef", 0.0)
+    anchor_kind = getattr(self, "ctrl_anchor_kind", "mean")
+    anchor_logstd_coef = getattr(self, "ctrl_anchor_logstd_coef", 0.0)
+    # per-update sums of the three anchor terms (mean, log std, KL), for logging
     anchor_gap_sum = _z.clone()
+    anchor_logstd_sum = _z.clone()
+    anchor_kl_sum = _z.clone()
     if anchor_coef > 0:
       anchor_every = getattr(self, "ctrl_anchor_every", 2_000_000)
       anchor_age = self.num_timesteps - getattr(self, "_ctrl_anchor_step", 0)
@@ -504,7 +529,11 @@ class AbstractSAC2P(AbstractSAC):
         self._ctrl_anchor_step = self.num_timesteps
     # the same for the dstb anchor
     dstb_anchor_coef = getattr(self, "dstb_anchor_coef", 0.0)
+    dstb_anchor_kind = getattr(self, "dstb_anchor_kind", "mean")
+    dstb_anchor_logstd_coef = getattr(self, "dstb_anchor_logstd_coef", 0.0)
     dstb_anchor_gap_sum = _z.clone()
+    dstb_anchor_logstd_sum = _z.clone()
+    dstb_anchor_kl_sum = _z.clone()
     if dstb_anchor_coef > 0:
       dstb_anchor_every = getattr(self, "dstb_anchor_every", 2_000_000)
       dstb_anchor_age = self.num_timesteps - getattr(self, "_dstb_anchor_step", 0)
@@ -573,14 +602,15 @@ class AbstractSAC2P(AbstractSAC):
         # the logged loss stays the SAC part, comparable to runs without the anchor
         ctrl_loss_sum += ctrl_loss.detach(); n_ctrl += 1
         if anchor_coef > 0:
-          # squared distance of the deterministic action from the anchor's,
-          # summed over action dims, mean over states
-          ctrl_det = self.actor(rd.observations, deterministic=True)
-          with th.no_grad():
-            ctrl_ref = self._ctrl_anchor(rd.observations, deterministic=True)
-          anchor_sq = (ctrl_det - ctrl_ref).pow(2).sum(dim=1).mean()
-          ctrl_loss = ctrl_loss + anchor_coef * anchor_sq
-          anchor_gap_sum += anchor_sq.detach()
+          mean_sq, logstd_sq, kl = self._anchor_terms(
+            self.actor, self._ctrl_anchor, rd.observations)
+          if anchor_kind == "kl":
+            ctrl_loss = ctrl_loss + anchor_coef * kl
+          else:
+            ctrl_loss = ctrl_loss + anchor_coef * mean_sq + anchor_logstd_coef * logstd_sq
+          anchor_gap_sum += mean_sq.detach()
+          anchor_logstd_sum += logstd_sq.detach()
+          anchor_kl_sum += kl.detach()
         self.actor.optimizer.zero_grad()
         ctrl_loss.backward()
         self.actor.optimizer.step()
@@ -596,13 +626,16 @@ class AbstractSAC2P(AbstractSAC):
         dstb_loss = (dstb_ent * dstb_logp + min_q).mean()
         dstb_loss_sum += dstb_loss.detach(); n_dstb += 1
         if dstb_anchor_coef > 0:
-          # squared distance of the deterministic dstb action from the anchor's
-          dstb_det = self.dstb_actor(rd.observations, deterministic=True)
-          with th.no_grad():
-            dstb_ref = self._dstb_anchor(rd.observations, deterministic=True)
-          dstb_anchor_sq = (dstb_det - dstb_ref).pow(2).sum(dim=1).mean()
-          dstb_loss = dstb_loss + dstb_anchor_coef * dstb_anchor_sq
-          dstb_anchor_gap_sum += dstb_anchor_sq.detach()
+          mean_sq, logstd_sq, kl = self._anchor_terms(
+            self.dstb_actor, self._dstb_anchor, rd.observations)
+          if dstb_anchor_kind == "kl":
+            dstb_loss = dstb_loss + dstb_anchor_coef * kl
+          else:
+            dstb_loss = (dstb_loss + dstb_anchor_coef * mean_sq
+                         + dstb_anchor_logstd_coef * logstd_sq)
+          dstb_anchor_gap_sum += mean_sq.detach()
+          dstb_anchor_logstd_sum += logstd_sq.detach()
+          dstb_anchor_kl_sum += kl.detach()
         self.dstb_actor.optimizer.zero_grad()
         dstb_loss.backward()
         self.dstb_actor.optimizer.step()
@@ -642,6 +675,10 @@ class AbstractSAC2P(AbstractSAC):
         anchor_rms = (anchor_gap_sum / n_ctrl / self.ctrl_action_dim).sqrt()
         self.logger.record_mean("train/ctrl_anchor_gap", anchor_rms.item())
         self.logger.record("train/ctrl_anchor_coef", float(anchor_coef))
+        # RMS per action dim of the log std's distance, and the mean KL
+        logstd_rms = (anchor_logstd_sum / n_ctrl / self.ctrl_action_dim).sqrt()
+        self.logger.record_mean("train/ctrl_anchor_logstd_gap", logstd_rms.item())
+        self.logger.record_mean("train/ctrl_anchor_kl", (anchor_kl_sum / n_ctrl).item())
     if n_dstb:
       self.logger.record_mean("train/dstb_actor_loss", (dstb_loss_sum / n_dstb).item())
       if dstb_anchor_coef > 0:
@@ -649,6 +686,10 @@ class AbstractSAC2P(AbstractSAC):
         dstb_anchor_rms = (dstb_anchor_gap_sum / n_dstb / self.policy.dstb_action_dim).sqrt()
         self.logger.record_mean("train/dstb_anchor_gap", dstb_anchor_rms.item())
         self.logger.record("train/dstb_anchor_coef", float(dstb_anchor_coef))
+        dstb_dim = self.policy.dstb_action_dim
+        dstb_logstd_rms = (dstb_anchor_logstd_sum / n_dstb / dstb_dim).sqrt()
+        self.logger.record_mean("train/dstb_anchor_logstd_gap", dstb_logstd_rms.item())
+        self.logger.record_mean("train/dstb_anchor_kl", (dstb_anchor_kl_sum / n_dstb).item())
     # Per-actor entropy temperature (alpha) + gamma; ctrl_ent/dstb_ent hold the
     # last step's values.
     self.logger.record("train/ent_coef_ctrl", float(ctrl_ent.mean()))
@@ -657,6 +698,30 @@ class AbstractSAC2P(AbstractSAC):
       self.logger.record("train/dstb_sample_cos", float(dstb_cos))
       self.logger.record("train/ctrl_sample_cos", float(ctrl_cos))
     self.logger.record("train/gamma", float(self.gamma))
+
+  @staticmethod
+  def _anchor_terms(actor, anchor, obs):
+    """An actor's distance from its frozen anchor copy on a batch, as three
+    terms (each summed over action dims, mean over states; gradients reach the
+    actor only):
+      mean_sq    ||tanh(mu) - tanh(mu_ref)||^2, the squashed deterministic action
+      logstd_sq  ||log_std - log_std_ref||^2
+      kl         KL(pi || pi_ref) of the pre-squash diagonal Gaussians
+    """
+    mean, log_std, _ = actor.get_action_dist_params(obs)
+    with th.no_grad():
+      ref_mean, ref_log_std, _ = anchor.get_action_dist_params(obs)
+    # the deterministic action is the squashed mean
+    mean_sq = (th.tanh(mean) - th.tanh(ref_mean)).pow(2).sum(dim=1).mean()
+    logstd_sq = (log_std - ref_log_std).pow(2).sum(dim=1).mean()
+    # KL(N(mu, s^2) || N(mu_ref, s_ref^2)) per dim:
+    #   log s_ref - log s + (s^2 + (mu - mu_ref)^2) / (2 s_ref^2) - 1/2
+    var = (2.0 * log_std).exp()
+    ref_var = (2.0 * ref_log_std).exp()
+    kl_dims = (ref_log_std - log_std
+               + (var + (mean - ref_mean).pow(2)) / (2.0 * ref_var) - 0.5)
+    kl = kl_dims.sum(dim=1).mean()
+    return mean_sq, logstd_sq, kl
 
   def _excluded_save_params(self):
     # League runtime objects are rebuilt by _setup_model on load; the eval env in

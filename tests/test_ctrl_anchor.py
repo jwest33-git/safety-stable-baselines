@@ -9,6 +9,7 @@ between refreshes of the frozen copy), plus the ``train/ctrl_anchor_gap`` and
 
 from __future__ import annotations
 
+import copy
 import os
 import sys
 import tempfile
@@ -202,6 +203,89 @@ def test_dstb_save_load():
   print("[ok] dstb save/load: options kept, anchor retaken from the loaded dstb")
 
 
+def _logstd_gap(actor, anchor, obs):
+  """RMS gap between an actor's log std and its anchor's."""
+  with th.no_grad():
+    _, log_std, _ = actor.get_action_dist_params(obs)
+    _, ref_log_std, _ = anchor.get_action_dist_params(obs)
+  return float((log_std - ref_log_std).pow(2).mean().sqrt())
+
+
+def test_anchor_terms():
+  model = _model(ctrl_anchor_coef=1.0, dstb_anchor_coef=1.0, ctrl_anchor_every=10**9,
+                 dstb_anchor_every=10**9)
+  obs = _obs(model)
+  for actor, anchor in ((model.actor, model._ctrl_anchor),
+                        (model.dstb_actor, model._dstb_anchor)):
+    # the deterministic action is the squashed mean
+    with th.no_grad():
+      mean, log_std, _ = actor.get_action_dist_params(obs)
+      assert th.allclose(actor(obs, deterministic=True), th.tanh(mean), atol=1e-6)
+    # all three terms vanish against the actor's own copy
+    terms = SafetySAC2P._anchor_terms(actor, copy.deepcopy(actor), obs)
+    assert all(abs(float(t)) < 1e-6 for t in terms), terms
+  # the KL matches torch.distributions on a moved ctrl
+  model.train(gradient_steps=50, batch_size=256)
+  _, _, kl = SafetySAC2P._anchor_terms(model.actor, model._ctrl_anchor, obs)
+  with th.no_grad():
+    mean, log_std, _ = model.actor.get_action_dist_params(obs)
+    ref_mean, ref_log_std, _ = model._ctrl_anchor.get_action_dist_params(obs)
+  now = th.distributions.Normal(mean, log_std.exp())
+  ref = th.distributions.Normal(ref_mean, ref_log_std.exp())
+  expected = th.distributions.kl_divergence(now, ref).sum(dim=1).mean()
+  assert float(kl) > 0
+  assert abs(float(kl) - float(expected)) < 1e-4 * max(1.0, float(expected)), (kl, expected)
+  print(f"[ok] anchor terms: det = tanh(mean), zero at the copy, KL {float(kl):.4f} matches torch")
+
+
+def test_bad_kind():
+  try:
+    _model(ctrl_anchor_kind="wasserstein")
+  except ValueError:
+    print("[ok] an unknown anchor kind is refused")
+    return
+  raise AssertionError("an unknown anchor kind was accepted")
+
+
+def test_logstd_anchor_holds_std():
+  # mean anchor on both actors, with and without the log std term: the log std
+  # term keeps both stds near the anchor's
+  gaps = {}
+  for coef in (0.0, 100.0):
+    model = _model(ctrl_anchor_coef=1.0, dstb_anchor_coef=1.0, ctrl_anchor_every=10**9,
+                   dstb_anchor_every=10**9, ctrl_anchor_logstd_coef=coef,
+                   dstb_anchor_logstd_coef=coef)
+    obs = _obs(model)
+    model.train(gradient_steps=300, batch_size=256)
+    gaps[coef] = (_logstd_gap(model.actor, model._ctrl_anchor, obs),
+                  _logstd_gap(model.dstb_actor, model._dstb_anchor, obs))
+    assert "train/dstb_anchor_logstd_gap" in model.logger.name_to_value
+  for i in (0, 1):
+    assert gaps[100.0][i] < 0.5 * gaps[0.0][i], gaps
+  print(f"[ok] the log std anchor holds both stds: ctrl {gaps[100.0][0]:.4f} vs "
+        f"{gaps[0.0][0]:.4f}, dstb {gaps[100.0][1]:.4f} vs {gaps[0.0][1]:.4f}")
+
+
+def test_kl_anchor_holds_both():
+  # a strong KL anchor holds mean and std; the mean anchor alone leaves the std
+  gaps = {}
+  for kind, coef in (("mean", 100.0), ("kl", 100.0)):
+    model = _model(ctrl_anchor_coef=coef, dstb_anchor_coef=coef, ctrl_anchor_every=10**9,
+                   dstb_anchor_every=10**9, ctrl_anchor_kind=kind, dstb_anchor_kind=kind)
+    obs = _obs(model)
+    model.train(gradient_steps=300, batch_size=256)
+    gaps[kind] = (_det_gap(model, obs), _dstb_gap(model, obs),
+                  _logstd_gap(model.actor, model._ctrl_anchor, obs),
+                  _logstd_gap(model.dstb_actor, model._dstb_anchor, obs))
+    assert "train/ctrl_anchor_kl" in model.logger.name_to_value
+  # the KL anchor holds the means about as well and the stds better
+  assert gaps["kl"][0] < 0.05 and gaps["kl"][1] < 0.05, gaps
+  assert gaps["kl"][2] < gaps["mean"][2] and gaps["kl"][3] < gaps["mean"][3], gaps
+  print("[ok] the KL anchor holds means and stds: "
+        + ", ".join(f"{k} mean {v[0]:.4f}/{v[1]:.4f} std {v[2]:.4f}/{v[3]:.4f}"
+                    for k, v in gaps.items()))
+
+
 if __name__ == "__main__":
   test_off_by_default()
   test_frozen_copy()
@@ -213,3 +297,7 @@ if __name__ == "__main__":
   test_dstb_refresh()
   test_dstb_anchor_holds_dstb()
   test_dstb_save_load()
+  test_anchor_terms()
+  test_bad_kind()
+  test_logstd_anchor_holds_std()
+  test_kl_anchor_holds_both()
