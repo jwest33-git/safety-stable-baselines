@@ -122,6 +122,12 @@ class AbstractSAC2P(AbstractSAC):
     # train() with lambda > 0.
     ctrl_anchor_coef: float = 0.0,
     ctrl_anchor_every: int = 2_000_000,
+    # --- dstb action anchor ---
+    # the same anchor on the dstb actor: dstb_anchor_coef * E_s ||d_det - d_ref||^2
+    # added to the dstb actor loss, d_ref from a frozen dstb copy retaken every
+    # dstb_anchor_every env steps. A soft alternative to freezing the dstb.
+    dstb_anchor_coef: float = 0.0,
+    dstb_anchor_every: int = 2_000_000,
     **kwargs,
   ) -> None:
     self.ctrl_anchor_coef = float(ctrl_anchor_coef)
@@ -130,6 +136,11 @@ class AbstractSAC2P(AbstractSAC):
     # loaded model takes a fresh copy of its loaded ctrl)
     self._ctrl_anchor = None
     self._ctrl_anchor_step = 0
+    self.dstb_anchor_coef = float(dstb_anchor_coef)
+    self.dstb_anchor_every = int(dstb_anchor_every)
+    # the frozen dstb copy and its env step (not saved either)
+    self._dstb_anchor = None
+    self._dstb_anchor_step = 0
     self._dstb_min_alpha_arg = None if dstb_min_alpha is None else float(dstb_min_alpha)
     self._dstb_target_entropy_arg = (
       None if dstb_target_entropy is None else float(dstb_target_entropy))
@@ -491,6 +502,19 @@ class AbstractSAC2P(AbstractSAC):
         self._ctrl_anchor.requires_grad_(False)
         self._ctrl_anchor.set_training_mode(False)
         self._ctrl_anchor_step = self.num_timesteps
+    # the same for the dstb anchor
+    dstb_anchor_coef = getattr(self, "dstb_anchor_coef", 0.0)
+    dstb_anchor_gap_sum = _z.clone()
+    if dstb_anchor_coef > 0:
+      dstb_anchor_every = getattr(self, "dstb_anchor_every", 2_000_000)
+      dstb_anchor_age = self.num_timesteps - getattr(self, "_dstb_anchor_step", 0)
+      if getattr(self, "_dstb_anchor", None) is None or dstb_anchor_age >= dstb_anchor_every:
+        # (re)take the frozen copy from the current dstb; no gradients, no optimizer
+        self._dstb_anchor = copy.deepcopy(self.dstb_actor)
+        self._dstb_anchor.optimizer = None
+        self._dstb_anchor.requires_grad_(False)
+        self._dstb_anchor.set_training_mode(False)
+        self._dstb_anchor_step = self.num_timesteps
     for step in range(gradient_steps):
       rd = self.replay_buffer.sample(batch_size, env=self._vec_normalize_env)
 
@@ -571,6 +595,14 @@ class AbstractSAC2P(AbstractSAC):
         min_q, _ = th.min(q_pi, dim=1, keepdim=True)
         dstb_loss = (dstb_ent * dstb_logp + min_q).mean()
         dstb_loss_sum += dstb_loss.detach(); n_dstb += 1
+        if dstb_anchor_coef > 0:
+          # squared distance of the deterministic dstb action from the anchor's
+          dstb_det = self.dstb_actor(rd.observations, deterministic=True)
+          with th.no_grad():
+            dstb_ref = self._dstb_anchor(rd.observations, deterministic=True)
+          dstb_anchor_sq = (dstb_det - dstb_ref).pow(2).sum(dim=1).mean()
+          dstb_loss = dstb_loss + dstb_anchor_coef * dstb_anchor_sq
+          dstb_anchor_gap_sum += dstb_anchor_sq.detach()
         self.dstb_actor.optimizer.zero_grad()
         dstb_loss.backward()
         self.dstb_actor.optimizer.step()
@@ -612,6 +644,11 @@ class AbstractSAC2P(AbstractSAC):
         self.logger.record("train/ctrl_anchor_coef", float(anchor_coef))
     if n_dstb:
       self.logger.record_mean("train/dstb_actor_loss", (dstb_loss_sum / n_dstb).item())
+      if dstb_anchor_coef > 0:
+        # RMS per action dim of the dstb's distance from its anchor
+        dstb_anchor_rms = (dstb_anchor_gap_sum / n_dstb / self.policy.dstb_action_dim).sqrt()
+        self.logger.record_mean("train/dstb_anchor_gap", dstb_anchor_rms.item())
+        self.logger.record("train/dstb_anchor_coef", float(dstb_anchor_coef))
     # Per-actor entropy temperature (alpha) + gamma; ctrl_ent/dstb_ent hold the
     # last step's values.
     self.logger.record("train/ent_coef_ctrl", float(ctrl_ent.mean()))
@@ -635,6 +672,7 @@ class AbstractSAC2P(AbstractSAC):
       # retaken from the loaded ctrl at the first train(), so checkpoints stay
       # loadable by safety_sb3 versions without the option
       "_ctrl_anchor",
+      "_dstb_anchor",
     ]
 
   def _get_torch_save_params(self):

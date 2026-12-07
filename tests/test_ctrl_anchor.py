@@ -1,7 +1,8 @@
-"""The ctrl action anchor in the two-player SAC learners: ``ctrl_anchor_coef``
-(lambda * ||a_det - a_ref||^2 in the ctrl actor loss) and ``ctrl_anchor_every``
-(env steps between refreshes of the frozen ctrl copy), plus the
-``train/ctrl_anchor_gap`` metric. CPU only, on the two-player double integrator.
+"""The ctrl and dstb action anchors in the two-player SAC learners:
+``ctrl_anchor_coef`` / ``dstb_anchor_coef`` (lambda * ||a_det - a_ref||^2 in
+that actor's loss) and ``ctrl_anchor_every`` / ``dstb_anchor_every`` (env steps
+between refreshes of the frozen copy), plus the ``train/ctrl_anchor_gap`` and
+``train/dstb_anchor_gap`` metrics. CPU only, on the two-player double integrator.
 
   python tests/test_ctrl_anchor.py
 """
@@ -127,9 +128,88 @@ def test_save_load():
   print("[ok] save/load: options kept, anchor retaken from the loaded ctrl")
 
 
+def _dstb_gap(model, obs):
+  """RMS gap between the dstb's deterministic actions and its anchor's."""
+  with th.no_grad():
+    now = model.dstb_actor(obs, deterministic=True)
+    ref = model._dstb_anchor(obs, deterministic=True)
+  return float((now - ref).pow(2).mean().sqrt())
+
+
+def test_dstb_off_by_default():
+  # the ctrl anchor alone leaves the dstb unanchored
+  model = _model(ctrl_anchor_coef=1.0)
+  model.train(gradient_steps=2, batch_size=256)
+  assert model._dstb_anchor is None
+  assert "train/dstb_anchor_gap" not in model.logger.name_to_value
+  print("[ok] dstb anchor off by default")
+
+
+def test_dstb_frozen_copy():
+  model = _model(dstb_anchor_coef=1.0, dstb_anchor_every=10**9)
+  anchor = model._dstb_anchor
+  assert anchor is not None
+  assert anchor.optimizer is None
+  assert all(not p.requires_grad for p in anchor.parameters())
+  # the ctrl anchor stays off
+  assert model._ctrl_anchor is None
+  before = _flat(anchor.parameters())
+  model.train(gradient_steps=20, batch_size=256)
+  assert model._dstb_anchor is anchor
+  assert th.equal(before, _flat(anchor.parameters()))
+  assert "train/dstb_anchor_gap" in model.logger.name_to_value
+  print("[ok] the dstb anchor is a frozen copy that training leaves alone")
+
+
+def test_dstb_refresh():
+  model = _model(dstb_anchor_coef=1.0, dstb_anchor_every=100)
+  assert model._dstb_anchor_step >= 900
+  model.num_timesteps += 100
+  model.train(gradient_steps=1, batch_size=256)
+  assert model._dstb_anchor_step == model.num_timesteps
+  assert _dstb_gap(model, _obs(model)) < 0.05
+  print("[ok] the dstb anchor is retaken every dstb_anchor_every steps")
+
+
+def test_dstb_anchor_holds_dstb():
+  gaps = {}
+  for coef in (0.0, 100.0):
+    model = _model(dstb_anchor_coef=1.0, dstb_anchor_every=10**9)
+    model.dstb_anchor_coef = coef
+    start = model._dstb_anchor
+    obs = _obs(model)
+    model.train(gradient_steps=300, batch_size=256)
+    # with coef 0 the copy isn't consulted, so measure against the start copy
+    model._dstb_anchor = start
+    gaps[coef] = _dstb_gap(model, obs)
+  assert gaps[100.0] < 0.5 * gaps[0.0], gaps
+  print(f"[ok] the anchor holds the dstb: gap {gaps[100.0]:.4f} vs {gaps[0.0]:.4f} free")
+
+
+def test_dstb_save_load():
+  model = _model(dstb_anchor_coef=0.5, dstb_anchor_every=500)
+  with tempfile.TemporaryDirectory() as d:
+    path = os.path.join(d, "m.zip")
+    model.save(path)
+    loaded = SafetySAC2P.load(path, env=TwoPlayerDoubleIntegratorEnv(), device=DEV)
+  assert loaded.dstb_anchor_coef == 0.5
+  assert loaded.dstb_anchor_every == 500
+  assert loaded._dstb_anchor is None
+  loaded.replay_buffer = model.replay_buffer
+  loaded.set_logger(model.logger)
+  loaded.train(gradient_steps=1, batch_size=256)
+  assert loaded._dstb_anchor is not None
+  print("[ok] dstb save/load: options kept, anchor retaken from the loaded dstb")
+
+
 if __name__ == "__main__":
   test_off_by_default()
   test_frozen_copy()
   test_refresh()
   test_anchor_holds_ctrl()
   test_save_load()
+  test_dstb_off_by_default()
+  test_dstb_frozen_copy()
+  test_dstb_refresh()
+  test_dstb_anchor_holds_dstb()
+  test_dstb_save_load()
