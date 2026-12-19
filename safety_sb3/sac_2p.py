@@ -141,11 +141,29 @@ class AbstractSAC2P(AbstractSAC):
     ctrl_anchor_logstd_coef: float = 0.0,
     dstb_anchor_kind: str = "mean",
     dstb_anchor_logstd_coef: float = 0.0,
+    # --- the critic's level (both off by default) ---
+    # soft_target: the entropy term the critic target adds to V',
+    #   soft = -alpha_c * logpi_c(s') + alpha_d * logpi_d(s').
+    #   "keep" as above; "center" subtracts its batch mean (the uniform push on
+    #   the critic's level goes, the differences between rows stay); "drop"
+    #   leaves it out of the target. The actors' entropy losses and the
+    #   temperatures are unchanged in every mode.
+    # reservoir_loss_center: on a replay buffer that appends reservoir rows at
+    #   the end of each batch and sets ``last_n_res`` (their count), those rows'
+    #   TD errors lose their batch mean before squaring, so they put no net
+    #   gradient on a uniform shift of Q: the reservoir shapes differences
+    #   between states and actions, the main rows set the level.
+    soft_target: str = "keep",
+    reservoir_loss_center: bool = False,
     **kwargs,
   ) -> None:
     for kind in (ctrl_anchor_kind, dstb_anchor_kind):
       if kind not in ("mean", "kl"):
         raise ValueError(f"anchor kind {kind!r} is not 'mean' or 'kl'")
+    if soft_target not in ("keep", "center", "drop"):
+      raise ValueError(f"soft_target {soft_target!r} is not 'keep', 'center' or 'drop'")
+    self.soft_target = soft_target
+    self.reservoir_loss_center = bool(reservoir_loss_center)
     self.ctrl_anchor_kind = ctrl_anchor_kind
     self.ctrl_anchor_logstd_coef = float(ctrl_anchor_logstd_coef)
     self.dstb_anchor_kind = dstb_anchor_kind
@@ -534,6 +552,11 @@ class AbstractSAC2P(AbstractSAC):
     dstb_anchor_gap_sum = _z.clone()
     dstb_anchor_logstd_sum = _z.clone()
     dstb_anchor_kl_sum = _z.clone()
+    # getattr: models saved before the critic-level options load without them
+    soft_target = getattr(self, "soft_target", "keep")
+    res_center = getattr(self, "reservoir_loss_center", False)
+    # per-update sums of the soft term's batch mean, for logging
+    soft_sum = _z.clone()
     if dstb_anchor_coef > 0:
       dstb_anchor_every = getattr(self, "dstb_anchor_every", 2_000_000)
       dstb_anchor_age = self.num_timesteps - getattr(self, "_dstb_anchor_step", 0)
@@ -546,6 +569,9 @@ class AbstractSAC2P(AbstractSAC):
         self._dstb_anchor_step = self.num_timesteps
     for step in range(gradient_steps):
       rd = self.replay_buffer.sample(batch_size, env=self._vec_normalize_env)
+      # reservoir rows at the end of this batch (0 on a plain buffer), read
+      # right after sampling
+      n_res = int(getattr(self.replay_buffer, "last_n_res", 0))
 
       ctrl_pi, ctrl_logp = self.actor.action_log_prob(rd.observations)
       ctrl_logp = ctrl_logp.reshape(-1, 1)
@@ -571,17 +597,32 @@ class AbstractSAC2P(AbstractSAC):
         next_action = th.cat([next_ctrl, next_dstb], dim=1)
         next_q = th.cat(self.critic_target(rd.next_observations, next_action), dim=1)
         next_q, _ = th.min(next_q, dim=1, keepdim=True)
-        next_q = (
-          next_q
+        soft = (
           - ctrl_ent * next_ctrl_logp.reshape(-1, 1)
           + dstb_ent * next_dstb_logp.reshape(-1, 1)
         )
+        soft_sum += soft.mean()
+        if soft_target == "center":
+          soft = soft - soft.mean()
+        if soft_target != "drop":
+          next_q = next_q + soft
         # Backup for THIS learner's mode -- see safety_sb3.backups.
         # ReachAvoidSAC2P -> reach-avoid (eq. 6a); SafetySAC2P -> avoid (eq. 7).
         target_q = self._bellman_target(rd, next_q)
 
       current_q = self.critic(rd.observations, rd.actions)
-      critic_loss = 0.5 * sum(F.mse_loss(cq, target_q) for cq in current_q)
+      if res_center and n_res > 0:
+        # main rows first, reservoir rows last; the reservoir's TD errors lose
+        # their batch mean. Same per-row weight as the plain loss.
+        n_main = target_q.shape[0] - n_res
+        critic_loss = 0.0
+        for cq in current_q:
+          err = cq - target_q
+          err_main = err[:n_main]
+          err_res = err[n_main:] - err[n_main:].mean()
+          critic_loss = critic_loss + 0.5 * ((err_main ** 2).sum() + (err_res ** 2).sum()) / err.shape[0]
+      else:
+        critic_loss = 0.5 * sum(F.mse_loss(cq, target_q) for cq in current_q)
       _cl = critic_loss.detach()
       critic_loss_sum += _cl
       critic_loss_max = th.maximum(critic_loss_max, _cl)
@@ -666,6 +707,8 @@ class AbstractSAC2P(AbstractSAC):
     # record_mean + window max -- see AbstractSAC._record_window_max.
     if n_critic:
       self.logger.record_mean("train/critic_loss", (critic_loss_sum / n_critic).item())
+      # the soft term's batch mean before any centring (the uniform push per backup)
+      self.logger.record_mean("train/soft_target_mean", (soft_sum / n_critic).item())
       self._record_window_max("train/critic_loss_max", critic_loss_max.item())
     if n_ctrl:
       self.logger.record_mean("train/ctrl_actor_loss", (ctrl_loss_sum / n_ctrl).item())
