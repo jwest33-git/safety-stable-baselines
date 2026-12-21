@@ -153,8 +153,16 @@ class AbstractSAC2P(AbstractSAC):
     #   TD errors lose their batch mean before squaring, so they put no net
     #   gradient on a uniform shift of Q: the reservoir shapes differences
     #   between states and actions, the main rows set the level.
+    # twin_target: how V' reads the twin target heads.
+    #   "min" (clipped double-Q) uses min_i Q_target_i; each row's twin gap
+    #   min - mean of the heads (<= 0) pushes its target down.
+    #   "center" adds back the main rows' mean gap: the uniform downward push
+    #   on the level goes, the per-row pessimism differences stay (rows where
+    #   the heads disagree more stay lower). The mean is over the main rows
+    #   only, so the reservoir rows' larger gaps don't lift the main rows.
     soft_target: str = "keep",
     reservoir_loss_center: bool = False,
+    twin_target: str = "min",
     **kwargs,
   ) -> None:
     for kind in (ctrl_anchor_kind, dstb_anchor_kind):
@@ -162,8 +170,11 @@ class AbstractSAC2P(AbstractSAC):
         raise ValueError(f"anchor kind {kind!r} is not 'mean' or 'kl'")
     if soft_target not in ("keep", "center", "drop"):
       raise ValueError(f"soft_target {soft_target!r} is not 'keep', 'center' or 'drop'")
+    if twin_target not in ("min", "center"):
+      raise ValueError(f"twin_target {twin_target!r} is not 'min' or 'center'")
     self.soft_target = soft_target
     self.reservoir_loss_center = bool(reservoir_loss_center)
+    self.twin_target = twin_target
     self.ctrl_anchor_kind = ctrl_anchor_kind
     self.ctrl_anchor_logstd_coef = float(ctrl_anchor_logstd_coef)
     self.dstb_anchor_kind = dstb_anchor_kind
@@ -555,8 +566,11 @@ class AbstractSAC2P(AbstractSAC):
     # getattr: models saved before the critic-level options load without them
     soft_target = getattr(self, "soft_target", "keep")
     res_center = getattr(self, "reservoir_loss_center", False)
+    twin_target = getattr(self, "twin_target", "min")
     # per-update sums of the soft term's batch mean, for logging
     soft_sum = _z.clone()
+    # per-update sums of the main rows' mean twin gap (min - mean of the target heads)
+    twin_gap_sum = _z.clone()
     if dstb_anchor_coef > 0:
       dstb_anchor_every = getattr(self, "dstb_anchor_every", 2_000_000)
       dstb_anchor_age = self.num_timesteps - getattr(self, "_dstb_anchor_step", 0)
@@ -595,8 +609,15 @@ class AbstractSAC2P(AbstractSAC):
           rd.next_observations
         )
         next_action = th.cat([next_ctrl, next_dstb], dim=1)
-        next_q = th.cat(self.critic_target(rd.next_observations, next_action), dim=1)
-        next_q, _ = th.min(next_q, dim=1, keepdim=True)
+        next_heads = th.cat(self.critic_target(rd.next_observations, next_action), dim=1)
+        next_q, _ = th.min(next_heads, dim=1, keepdim=True)
+        # the twin gap per row; main rows first, reservoir rows last
+        twin_gap = next_q - next_heads.mean(dim=1, keepdim=True)
+        n_main_rows = twin_gap.shape[0] - n_res
+        main_gap = twin_gap[:n_main_rows].mean()
+        twin_gap_sum += main_gap
+        if twin_target == "center":
+          next_q = next_q - main_gap
         soft = (
           - ctrl_ent * next_ctrl_logp.reshape(-1, 1)
           + dstb_ent * next_dstb_logp.reshape(-1, 1)
@@ -709,6 +730,8 @@ class AbstractSAC2P(AbstractSAC):
       self.logger.record_mean("train/critic_loss", (critic_loss_sum / n_critic).item())
       # the soft term's batch mean before any centring (the uniform push per backup)
       self.logger.record_mean("train/soft_target_mean", (soft_sum / n_critic).item())
+      # the main rows' mean twin gap before any centring (the uniform push per backup)
+      self.logger.record_mean("train/twin_gap_mean", (twin_gap_sum / n_critic).item())
       self._record_window_max("train/critic_loss_max", critic_loss_max.item())
     if n_ctrl:
       self.logger.record_mean("train/ctrl_actor_loss", (ctrl_loss_sum / n_ctrl).item())
